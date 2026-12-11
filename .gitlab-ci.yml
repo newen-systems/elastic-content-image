@@ -1,0 +1,118 @@
+---
+# Build, test and release the elastic-content image. Self-contained: no includes, so it
+# runs on any GitLab instance with a runner that can run rootless buildah (see README,
+# "Runner"). Every value a site may need to change is a CI/CD variable:
+#
+#   KIBANA_MINOR       Kibana minor version to fetch docs for (default below)
+#   REGISTRY_IMAGE     where to push (default: this project's GitLab registry)
+#   REGISTRY_USER      registry login (default: the job's own CI_REGISTRY_USER)
+#   REGISTRY_PASSWORD  registry password, masked (default: CI_JOB_TOKEN)
+#   REGISTRY_CA_BUNDLE file-type variable: CA certificate(s) the registry's TLS
+#                      certificate chains to, when it is not publicly trusted
+#   BASE_IMAGE         a mirrored copy of the base image the Containerfile pins
+#   BUILDAH_IMAGE, CURL_IMAGE  mirrored copies of the two job images
+#   BUILD_RUNNER_TAG   runner tag for the build job, when only tagged runners can
+#                      run buildah
+#   HTTP_PROXY, HTTPS_PROXY, NO_PROXY  the egress proxy for the download
+#
+# Releases: a pipeline schedule (monthly) or a manual "Run pipeline" on the default
+# branch builds, tests, and tags <minor>-<yyyymmdd> and <minor>. Merge requests and
+# other pushes build and test only.
+
+stages: [build, test, release]
+
+variables:
+  KIBANA_MINOR: '9.5'
+  # quay.io/buildah/stable:v1.46.1
+  BUILDAH_IMAGE: quay.io/buildah/stable@sha256:bf6caa43ef79e31dbd0828ca61599c9c5f36bd7859c8089db916344307c545c6
+  # docker.io/curlimages/curl:8.24.0
+  CURL_IMAGE: docker.io/curlimages/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+  REGISTRY_IMAGE: $CI_REGISTRY_IMAGE
+  # Every pipeline's build, by pipeline id. The test job runs this exact image and
+  # the release job retags it, so what is released is what was tested.
+  CANDIDATE: $REGISTRY_IMAGE:pipeline-$CI_PIPELINE_ID
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH || $CI_COMMIT_TAG
+  auto_cancel:
+    on_new_commit: interruptible
+
+# Registry login, shared by the build and release jobs.
+.registry-login:
+  script:
+    - |
+      registry=${REGISTRY_IMAGE%%/*}
+      if [ -n "${REGISTRY_CA_BUNDLE:-}" ]; then
+        mkdir -p "/etc/containers/certs.d/$registry"
+        cp "$REGISTRY_CA_BUNDLE" "/etc/containers/certs.d/$registry/ca.crt"
+      fi
+      printf '%s' "${REGISTRY_PASSWORD:-$CI_JOB_TOKEN}" \
+        | buildah login -u "${REGISTRY_USER:-$CI_REGISTRY_USER}" --password-stdin "$registry"
+
+.build:
+  stage: build
+  image: $BUILDAH_IMAGE
+  interruptible: true
+  variables:
+    STORAGE_DRIVER: vfs
+    BUILDAH_ISOLATION: chroot
+  script:
+    - !reference [.registry-login, script]
+    # buildah passes HTTP_PROXY, HTTPS_PROXY and NO_PROXY into the download step and
+    # writes none of them into the image.
+    - buildah build --platform linux/amd64 --build-arg "KIBANA_MINOR=$KIBANA_MINOR"
+        ${BASE_IMAGE:+--build-arg "BASE_IMAGE=$BASE_IMAGE"} -f Containerfile -t "$CANDIDATE" .
+    - buildah push "$CANDIDATE"
+
+build:
+  extends: .build
+  rules:
+    - if: $BUILD_RUNNER_TAG
+      when: never
+    - when: on_success
+
+build:tagged:
+  extends: .build
+  tags: ['$BUILD_RUNNER_TAG']
+  rules:
+    - if: $BUILD_RUNNER_TAG
+
+# Runs the candidate as a service, the same way Kubernetes would reach it, and runs the
+# same checks as ./build.sh.
+test:
+  stage: test
+  image: $CURL_IMAGE
+  interruptible: true
+  services:
+    - name: $CANDIDATE
+      alias: content
+  script:
+    - |
+      i=0
+      until curl --noproxy '*' -sf -o /dev/null http://content:8080/healthz; do
+        i=$((i + 1)); [ "$i" -lt 60 ] || { echo "no answer on /healthz after 60s" >&2; exit 1; }
+        sleep 1
+      done
+    - sh ./smoke-test.sh http://content:8080
+
+release:
+  stage: release
+  image: $BUILDAH_IMAGE
+  variables:
+    STORAGE_DRIVER: vfs
+    BUILDAH_ISOLATION: chroot
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")
+  script:
+    - !reference [.registry-login, script]
+    - buildah pull "$CANDIDATE"
+    - |
+      for tag in "$KIBANA_MINOR-$(date -u +%Y%m%d)" "$KIBANA_MINOR"; do
+        buildah tag "$CANDIDATE" "$REGISTRY_IMAGE:$tag"
+        buildah push --digestfile digest "$REGISTRY_IMAGE:$tag"
+        echo "released $REGISTRY_IMAGE:$tag@$(cat digest)"
+      done

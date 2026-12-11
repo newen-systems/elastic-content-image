@@ -1,0 +1,6 @@
+.git
+.ci
+.gitlab-ci.yml
+README.md
+*.md
+.github

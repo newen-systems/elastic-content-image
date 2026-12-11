@@ -1,0 +1,90 @@
+---
+# Monthly release: build, smoke-test, push to ghcr.io and publish a GitHub release.
+# Pushes and pull requests run build and test only.
+name: release
+on:
+  schedule:
+    - cron: '0 3 1 * *'  # 03:00 UTC on the 1st of every month
+  workflow_dispatch:
+    inputs:
+      kibana_minor:
+        description: Kibana minor version to fetch docs for
+        default: '9.5'
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  KIBANA_MINOR: ${{ inputs.kibana_minor || '9.5' }}
+  IMAGE: ghcr.io/${{ github.repository_owner }}/elastic-content
+
+jobs:
+  test:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: ENGINE=podman ./build.sh
+
+  release:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # contents: write publishes the GitHub release, packages: write pushes the image,
+    # id-token and attestations sign the build provenance.
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Build and smoke-test
+        run: |
+          echo "TAG=$KIBANA_MINOR-$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+          ENGINE=podman IMAGE=localhost/elastic-content:candidate ./build.sh
+      - name: Push
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf %s "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          podman push --digestfile digest localhost/elastic-content:candidate "docker://$IMAGE:$TAG"
+          podman push localhost/elastic-content:candidate "docker://$IMAGE:$KIBANA_MINOR"
+          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          id=$(podman create localhost/elastic-content:candidate)
+          podman cp "$id:/usr/share/nginx/html/SHA256SUMS" SHA256SUMS
+          podman rm "$id" >/dev/null
+          {
+            echo "Kibana $KIBANA_MINOR docs, Security Labs and ELSER, built $(date -u +%F)."
+            echo
+            echo '```'
+            echo "docker pull $IMAGE:$TAG"
+            echo "docker pull $IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo 'Files:'
+            echo
+            awk '{print "- `" $2 "`"}' SHA256SUMS
+          } > notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" SHA256SUMS --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" SHA256SUMS --title "$TAG" --notes-file notes.md --target "$GITHUB_SHA"
+          fi
