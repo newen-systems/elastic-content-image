@@ -54,6 +54,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           printf %s "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # attest-build-provenance reads docker's credential file, not podman's.
+          printf %s "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           podman push --digestfile digest localhost/elastic-content:candidate "docker://$IMAGE:$TAG"
           podman push localhost/elastic-content:candidate "docker://$IMAGE:$KIBANA_MINOR"
           echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
