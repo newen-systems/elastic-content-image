@@ -10,7 +10,7 @@
 #   REGISTRY_CA_BUNDLE file-type variable: CA certificate(s) the registry's TLS
 #                      certificate chains to, when it is not publicly trusted
 #   BASE_IMAGE         a mirrored copy of the base image the Containerfile pins
-#   BUILDAH_IMAGE, CURL_IMAGE  mirrored copies of the two job images
+#   BUILDAH_IMAGE, CURL_IMAGE, SKOPEO_IMAGE  mirrored copies of the job images
 #   BUILD_RUNNER_TAG   runner tag for the build job, when only tagged runners can
 #                      run buildah
 #   HTTP_PROXY, HTTPS_PROXY, NO_PROXY  the egress proxy for the download
@@ -27,9 +27,11 @@ variables:
   BUILDAH_IMAGE: quay.io/buildah/stable@sha256:bf6caa43ef79e31dbd0828ca61599c9c5f36bd7859c8089db916344307c545c6
   # docker.io/curlimages/curl:8.24.0
   CURL_IMAGE: docker.io/curlimages/curl@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
+  # quay.io/skopeo/stable:v1.25.1
+  SKOPEO_IMAGE: quay.io/skopeo/stable@sha256:e1b2cc5bf00afc34574ea002a58b8693eb6e6ed94aac47cfdf22b7d7e477a8ca
   REGISTRY_IMAGE: $CI_REGISTRY_IMAGE
   # Every pipeline's build, by pipeline id. The test job runs this exact image and
-  # the release job retags it, so what is released is what was tested.
+  # the release job copies it by digest, so what is released is what was tested.
   CANDIDATE: $REGISTRY_IMAGE:pipeline-$CI_PIPELINE_ID
 
 workflow:
@@ -41,7 +43,8 @@ workflow:
   auto_cancel:
     on_new_commit: interruptible
 
-# Registry login, shared by the build and release jobs.
+# Registry login, shared by the build (buildah) and release (skopeo) jobs. Both read
+# /etc/containers/certs.d and the same auth file.
 .registry-login:
   script:
     - |
@@ -50,8 +53,9 @@ workflow:
         mkdir -p "/etc/containers/certs.d/$registry"
         cp "$REGISTRY_CA_BUNDLE" "/etc/containers/certs.d/$registry/ca.crt"
       fi
+      tool=buildah; command -v buildah >/dev/null 2>&1 || tool=skopeo
       printf '%s' "${REGISTRY_PASSWORD:-$CI_JOB_TOKEN}" \
-        | buildah login -u "${REGISTRY_USER:-$CI_REGISTRY_USER}" --password-stdin "$registry"
+        | "$tool" login -u "${REGISTRY_USER:-$CI_REGISTRY_USER}" --password-stdin "$registry"
 
 .build:
   stage: build
@@ -99,20 +103,20 @@ test:
       done
     - sh ./smoke-test.sh http://content:8080
 
+# skopeo copies registry to registry without unpacking layers: no user namespace, so
+# any runner can run it, and the released tags carry the tested digest unchanged.
 release:
   stage: release
-  image: $BUILDAH_IMAGE
-  variables:
-    STORAGE_DRIVER: vfs
-    BUILDAH_ISOLATION: chroot
+  image:
+    name: $SKOPEO_IMAGE
+    entrypoint: ['']
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")
   script:
     - !reference [.registry-login, script]
-    - buildah pull "$CANDIDATE"
+    - digest=$(skopeo inspect --format '{{.Digest}}' "docker://$CANDIDATE")
     - |
       for tag in "$KIBANA_MINOR-$(date -u +%Y%m%d)" "$KIBANA_MINOR"; do
-        buildah tag "$CANDIDATE" "$REGISTRY_IMAGE:$tag"
-        buildah push --digestfile digest "$REGISTRY_IMAGE:$tag"
-        echo "released $REGISTRY_IMAGE:$tag@$(cat digest)"
+        skopeo copy --preserve-digests "docker://$REGISTRY_IMAGE@$digest" "docker://$REGISTRY_IMAGE:$tag"
+        echo "released $REGISTRY_IMAGE:$tag@$digest"
       done

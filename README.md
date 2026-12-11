@@ -64,7 +64,7 @@ mirrored copy of the digest the Containerfile pins.
 1. **build**: buildah builds the image and pushes it as `pipeline-<id>`.
 2. **test**: the image runs as a job service, and the job runs `smoke-test.sh` against
    it.
-3. **release** (schedule or manual run on the default branch): tags the tested image
+3. **release** (schedule or manual run on the default branch): skopeo copies the tested digest to
    `<minor>-<yyyymmdd>` and `<minor>`.
 
 Merge requests and other pushes run build and test only. Add a monthly pipeline
