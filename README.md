@@ -15,18 +15,41 @@ The image is static. Everything is downloaded and checked when the image is buil
 and the running container fetches nothing. New content means a new build and a new
 tag.
 
-## Use the released image
+## Run it
 
-A release is built every month and published as this repository's package on
-ghcr.io (the Packages link on the GitHub page):
+**First time: follow [QUICKSTART.md](QUICKSTART.md)** (copy the image, apply
+`deploy/kubernetes.yaml`, point Elasticsearch and Kibana at it, install).
+
+| | |
+|---|---|
+| Image | `ghcr.io/newen-systems/elastic-content:<minor>` (newest) or `:<minor>-<yyyymmdd>` (fixed), `linux/amd64` |
+| Tag to use | the Kibana minor version you run: Kibana installs only docs built for its own minor |
+| Port | `8080/tcp`, plain HTTP |
+| User | uid/gid `101`, no capabilities, runs with a read-only root filesystem |
+| Environment variables | none |
+| Volumes | `/tmp` must be writable (an `emptyDir` or `--tmpfs /tmp`); nothing else |
+| Health | `GET /healthz` returns `200 ok`; ready in under a second |
+| Size | about 800 MB |
 
 ```bash
-docker pull ghcr.io/<owner>/elastic-content:9.5            # newest 9.5 build
-docker pull ghcr.io/<owner>/elastic-content:9.5-20261211   # one build, never moves
+docker run -d --name elastic-content --read-only --tmpfs /tmp -p 8080:8080 \
+  ghcr.io/newen-systems/elastic-content:9.5
+curl -s http://localhost:8080/healthz
 ```
 
-Each GitHub release lists the image digest and attaches `SHA256SUMS` for the files
-inside.
+| Setting | Value |
+|---|---|
+| `elasticsearch.yml` | `xpack.ml.model_repository: http://<service>:8080/models` |
+| `kibana.yml` | `xpack.productDocBase.artifactRepositoryUrl: http://<service>:8080/kb` |
+
+Then in Kibana open Agent Builder, then Documentation, and install "Elastic
+documentation" and "Security labs". Elasticsearch fetches ELSER from the image the first
+time it deploys the model; give the ML node 8Gi of memory.
+
+A release is built on the 1st of every month. Each GitHub release lists the image
+digest and attaches `SHA256SUMS` for the files inside. Verify where the image came from
+with `gh attestation verify oci://ghcr.io/newen-systems/elastic-content:<tag> -R
+newen-systems/elastic-content-image`.
 
 ## Build and test it yourself
 
@@ -104,29 +127,10 @@ The test job pulls the candidate through your local docker, so log docker in to 
 registry first. On an Apple Silicon Mac, use the native arm64 buildah image. Under
 Rosetta, buildah cannot re-execute itself.
 
-## Deploy
+## Refresh the content
 
-Point the stack at the in-cluster Service. Plain HTTP is fine:
-
-- Kibana accepts an `http://` repository URL.
-- Elasticsearch accepts an `http://` model repository and checks each model's sha256
-  again on import.
-- The traffic stays inside the namespace, and the content is public.
-
-```yaml
-# kibana.yml
-xpack.productDocBase.artifactRepositoryUrl: http://elastic-content.elastic-stack.svc:8080/kb
-# elasticsearch.yml
-xpack.ml.model_repository: http://elastic-content.elastic-stack.svc:8080/models
-```
-
-Run the container read-only as uid 101, with an `emptyDir` on `/tmp` (nginx writes
-its pid and temp files there). Use readiness and liveness probes on `/healthz`.
-Skip a startup probe: nginx serves in under a second, so the readiness probe already
-covers start-up.
-
-After rolling out a new tag, reinstall from Kibana: open Agent Builder, then
-Documentation.
+Roll out a newer tag, then reinstall from Kibana: Agent Builder, then Documentation. The
+running container never changes its content.
 
 ## License
 
